@@ -1,5 +1,6 @@
 require('dotenv').config();
 const { App } = require('@slack/bolt');
+const { spawn } = require('child_process');
 
 // Initialize the Bolt App
 
@@ -8,7 +9,37 @@ const app = new App({
   signingSecret: process.env.SLACK_SIGNING_SECRET
 });
 
-// [Insert your processAndChunkSlackMessage function here]
+// Map to track active speech processes per user: userId -> { process, viewId }
+const activeTTSProcesses = new Map();
+
+/**
+ * Helper: Generates the section block for the TTS modal
+ */
+function createTTSBlock(text, isPlaying) {
+  return [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: text || "_No text available_"
+      },
+      accessory: {
+        type: "button",
+        text: {
+          type: "plain_text",
+          text: isPlaying ? "⏹️ Stop" : "🔊 Play",
+          emoji: true
+        },
+        style: isPlaying ? "danger" : "primary",
+        action_id: isPlaying ? "tts_stop_action" : "tts_play_action"
+      }
+    }
+  ];
+}
+
+/**
+ * Core Bionic Processor
+ */
 
 function processAndChunkSlackMessage(text) {
   // 1. Tokenize URLs, Emojis, and raw text
@@ -91,7 +122,10 @@ function processAndChunkSlackMessage(text) {
   return chunks;
 }
 
-// Listen for your shortcut
+
+/* ==========================================================================
+   FEATURE 1: Focus Reading Shortcut (Modal Delivery)
+   ========================================================================== */
 
 app.shortcut('focus_reading_assistant', async ({ shortcut, ack, client }) => {
   try {
@@ -122,6 +156,141 @@ app.shortcut('focus_reading_assistant', async ({ shortcut, ack, client }) => {
     });
   } catch (error) {
     console.error("Error:", error);
+  }
+});
+
+
+/* ==========================================================================
+   FEATURE 2: In-Modal Interactive Text-to-Speech
+   ========================================================================== */
+
+// 1. Shortcut Trigger: Opens Modal with Play Button
+app.shortcut('tts_reader_shortcut', async ({ shortcut, ack, client }) => {
+  try {
+    await ack();
+
+    const originalText = shortcut.message.text || "";
+    const textToRead = originalText.replace(/(<http[^>]+>|:[a-zA-Z0-9_+\-]+:|[:<])/g, "");
+
+    await client.views.open({
+      trigger_id: shortcut.trigger_id,
+      view: {
+        type: "modal",
+        callback_id: "tts_modal",
+        notify_on_close: true, // Enables cleanup if user closes modal while audio plays
+        private_metadata: textToRead,
+        title: { type: "plain_text", text: "Text to Speech" },
+        close: { type: "plain_text", text: "Close" },
+        blocks: createTTSBlock(textToRead, false)
+      }
+    });
+  } catch (error) {
+    console.error("Error opening TTS modal:", error);
+  }
+});
+
+// 2. Play Action: Spawns 'say' & updates button to Stop
+app.action('tts_play_action', async ({ ack, body, client }) => {
+  await ack();
+
+  const userId = body.user.id;
+  const viewId = body.view.id;
+  const textToRead = body.view.private_metadata;
+
+  if (!textToRead) return;
+
+  // Kill existing speech process for this user if active
+  if (activeTTSProcesses.has(userId)) {
+    activeTTSProcesses.get(userId).process.kill();
+    activeTTSProcesses.delete(userId);
+  }
+
+  // Update modal UI to show Stop button
+  try {
+    await client.views.update({
+      view_id: viewId,
+      view: {
+        type: "modal",
+        callback_id: "tts_modal",
+        notify_on_close: true,
+        private_metadata: textToRead,
+        title: { type: "plain_text", text: "Text to Speech" },
+        close: { type: "plain_text", text: "Close" },
+        blocks: createTTSBlock(textToRead, true)
+      }
+    });
+  } catch (err) {
+    console.error("Error updating modal to Stop state:", err);
+  }
+
+  // Spawn macOS 'say' process directly to speaker output
+  const child = spawn('say', [textToRead]);
+  activeTTSProcesses.set(userId, { process: child, viewId });
+
+  // Handle process completion naturally
+  child.on('exit', async () => {
+    activeTTSProcesses.delete(userId);
+
+    // Reset button back to Play
+    try {
+      await client.views.update({
+        view_id: viewId,
+        view: {
+          type: "modal",
+          callback_id: "tts_modal",
+          notify_on_close: true,
+          private_metadata: textToRead,
+          title: { type: "plain_text", text: "Text to Speech" },
+          close: { type: "plain_text", text: "Close" },
+          blocks: createTTSBlock(textToRead, false)
+        }
+      });
+    } catch (err) {
+      // Ignore if user already closed modal
+    }
+  });
+});
+
+// 3. Stop Action: Kills 'say' process & updates button to Play
+app.action('tts_stop_action', async ({ ack, body, client }) => {
+  await ack();
+
+  const userId = body.user.id;
+  const viewId = body.view.id;
+  const textToRead = body.view.private_metadata;
+
+  if (activeTTSProcesses.has(userId)) {
+    activeTTSProcesses.get(userId).process.kill();
+    activeTTSProcesses.delete(userId);
+  }
+
+  // Reset modal UI back to Play button
+  try {
+    await client.views.update({
+      view_id: viewId,
+      view: {
+        type: "modal",
+        callback_id: "tts_modal",
+        notify_on_close: true,
+        private_metadata: textToRead,
+        title: { type: "plain_text", text: "Text to Speech" },
+        close: { type: "plain_text", text: "Close" },
+        blocks: createTTSBlock(textToRead, false)
+      }
+    });
+  } catch (err) {
+    console.error("Error updating modal to Play state:", err);
+  }
+});
+
+// 4. Modal Closed Handler: Kills process if modal is dismissed during audio playback
+app.view({ callback_id: 'tts_modal', type: 'view_closed' }, async ({ ack, body }) => {
+  await ack();
+  const userId = body.user.id;
+  
+  if (activeTTSProcesses.has(userId)) {
+    activeTTSProcesses.get(userId).process.kill();
+    activeTTSProcesses.delete(userId);
   }
 });
 
