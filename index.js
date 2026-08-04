@@ -224,7 +224,8 @@ app.action('tts_play_action', async ({ ack, body, client }) => {
   }
 
   // Spawn macOS 'say' process directly to speaker output
-  const child = spawn('say', [textToRead]);
+  // Adding a single space ensures the OS never mistakes the text for a command flag
+  const child = spawn('say', [` ${textToRead}`]);
   activeTTSProcesses.set(userId, { process: child, viewId });
 
   // Handle process completion naturally
